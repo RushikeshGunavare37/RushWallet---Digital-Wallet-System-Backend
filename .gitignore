@@ -1,0 +1,23 @@
+# Maven build output
+target/
+
+# Local H2 database files
+data/
+
+# IDE files (IntelliJ / VS Code / Eclipse)
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment & local secret overrides
+.env
+*.env
+application-local.properties
+application-local.yml
