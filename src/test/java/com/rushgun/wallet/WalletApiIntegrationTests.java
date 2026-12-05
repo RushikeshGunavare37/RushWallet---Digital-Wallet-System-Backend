@@ -740,4 +740,40 @@ class WalletApiIntegrationTests {
                         .header("Authorization", bearer(aliceToken)))
                 .andExpect(status().isForbidden());
     }
+
+    @Test
+    void recipientLookupValidatesRecipientEligibilityAndSelfTransfer() throws Exception {
+        // Lookup by email
+        mvc.perform(get("/wallet/recipient?email=bob@example.com")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Bob Jones"))
+                .andExpect(jsonPath("$.walletStatus").value("ACTIVE"))
+                .andExpect(jsonPath("$.eligible").value(true));
+
+        // Lookup by mobile number
+        mvc.perform(get("/wallet/recipient?mobileNumber=9123456789")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Bob Jones"))
+                .andExpect(jsonPath("$.eligible").value(true));
+
+        // Self lookup rejected
+        mvc.perform(get("/wallet/recipient?email=alice@example.com")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isBadRequest());
+
+        // Unknown recipient -> 404
+        mvc.perform(get("/wallet/recipient?email=nobody@example.com")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isNotFound());
+
+        // Frozen recipient wallet -> eligible=false
+        jdbc.update("UPDATE wallets SET status='FROZEN' WHERE user_id = (SELECT id FROM users WHERE email='bob@example.com')");
+        mvc.perform(get("/wallet/recipient?email=bob@example.com")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.walletStatus").value("FROZEN"))
+                .andExpect(jsonPath("$.eligible").value(false));
+    }
 }

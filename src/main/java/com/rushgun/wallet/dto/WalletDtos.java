@@ -85,6 +85,16 @@ public class WalletDtos {
     ) {
     }
 
+    public record RecipientLookupResponse(
+            String name,
+            String email,
+            String mobileNumber,
+            String walletStatus,
+            boolean eligible,
+            String message
+    ) {
+    }
+
     public record TransactionResponse(
             Long id,
             String referenceId,

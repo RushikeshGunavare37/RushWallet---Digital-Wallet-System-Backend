@@ -1,5 +1,6 @@
 package com.rushgun.wallet.service;
 
+import com.rushgun.wallet.dto.WalletDtos.RecipientLookupResponse;
 import com.rushgun.wallet.dto.WalletDtos.TransactionResponse;
 import com.rushgun.wallet.dto.WalletDtos.TransferRequest;
 import com.rushgun.wallet.dto.WalletDtos.WalletResponse;
@@ -9,7 +10,6 @@ import com.rushgun.wallet.entity.TransactionType;
 import com.rushgun.wallet.entity.Wallet;
 import com.rushgun.wallet.entity.WalletTransaction;
 import com.rushgun.wallet.exception.ApiException;
-import com.rushgun.wallet.repository.UserRepository;
 import com.rushgun.wallet.repository.WalletRepository;
 import com.rushgun.wallet.repository.WalletTransactionRepository;
 import com.rushgun.wallet.util.ValidationUtils;
@@ -29,22 +29,46 @@ import java.util.Objects;
 public class WalletService {
 
     private final WalletRepository wallets;
-    private final UserRepository users;
+    private final RecipientResolver recipientResolver;
     private final WalletTransactionRepository transactions;
     private final WalletTransactionExecutor executor;
     private final TransactionAuditService auditService;
 
     public WalletService(
             WalletRepository wallets,
-            UserRepository users,
+            RecipientResolver recipientResolver,
             WalletTransactionRepository transactions,
             WalletTransactionExecutor executor,
             TransactionAuditService auditService) {
         this.wallets = wallets;
-        this.users = users;
+        this.recipientResolver = recipientResolver;
         this.transactions = transactions;
         this.executor = executor;
         this.auditService = auditService;
+    }
+
+    @Transactional(readOnly = true)
+    public RecipientLookupResponse lookupRecipient(
+            String senderEmail,
+            String recipientEmail,
+            String recipientMobileNumber) {
+        AppUser sender = findUserByEmail(senderEmail, "User not found");
+        AppUser recipient = recipientResolver.resolveRecipient(recipientEmail, recipientMobileNumber);
+
+        if (sender.getId().equals(recipient.getId())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot transfer to yourself");
+        }
+
+        Wallet recipientWallet = findWalletByUserId(recipient.getId(), "Recipient wallet not found");
+        boolean frozen = recipientWallet.isFrozen();
+        return new RecipientLookupResponse(
+                recipient.getName(),
+                recipient.getEmail(),
+                recipient.getMobileNumber(),
+                recipientWallet.getStatus().name(),
+                !frozen,
+                frozen ? "Recipient wallet is frozen" : "Recipient verified"
+        );
     }
 
     @Transactional(readOnly = true)
@@ -156,9 +180,7 @@ public class WalletService {
     }
 
     private AppUser findUserByEmail(String email, String notFoundMessage) {
-        String normalized = ValidationUtils.normalizeEmail(email);
-        return users.findByEmail(normalized)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, notFoundMessage));
+        return recipientResolver.findUserByEmail(email, notFoundMessage);
     }
 
     private Wallet findWalletByUserId(Long userId, String notFoundMessage) {

@@ -7,7 +7,6 @@ import com.rushgun.wallet.entity.TransactionType;
 import com.rushgun.wallet.entity.Wallet;
 import com.rushgun.wallet.entity.WalletTransaction;
 import com.rushgun.wallet.exception.ApiException;
-import com.rushgun.wallet.repository.UserRepository;
 import com.rushgun.wallet.repository.WalletRepository;
 import com.rushgun.wallet.repository.WalletTransactionRepository;
 import com.rushgun.wallet.util.HashUtils;
@@ -33,19 +32,19 @@ public class WalletTransactionExecutor {
     private static final Logger log = LoggerFactory.getLogger(WalletTransactionExecutor.class);
 
     private final WalletRepository wallets;
-    private final UserRepository users;
+    private final RecipientResolver recipientResolver;
     private final WalletTransactionRepository transactions;
     private final BigDecimal maxTransactionAmount;
     private final BigDecimal dailyOutgoingLimit;
 
     public WalletTransactionExecutor(
             WalletRepository wallets,
-            UserRepository users,
+            RecipientResolver recipientResolver,
             WalletTransactionRepository transactions,
             @Value("${app.wallet.max-transaction-amount:100000.00}") BigDecimal maxTransactionAmount,
             @Value("${app.wallet.daily-outgoing-limit:250000.00}") BigDecimal dailyOutgoingLimit) {
         this.wallets = wallets;
-        this.users = users;
+        this.recipientResolver = recipientResolver;
         this.transactions = transactions;
         this.maxTransactionAmount = maxTransactionAmount;
         this.dailyOutgoingLimit = dailyOutgoingLimit;
@@ -262,38 +261,11 @@ public class WalletTransactionExecutor {
     }
 
     private AppUser resolveRecipient(String recipientEmail, String recipientMobileNumber) {
-        boolean hasEmail = recipientEmail != null && !recipientEmail.isBlank();
-        boolean hasMobile = recipientMobileNumber != null && !recipientMobileNumber.isBlank();
-
-        if (!hasEmail && !hasMobile) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Recipient email or mobile number is required");
-        }
-
-        if (hasEmail && hasMobile) {
-            AppUser byEmail = findUserByEmail(recipientEmail, "Recipient not found");
-            String normalizedMobile = ValidationUtils.normalizeMobileNumber(recipientMobileNumber);
-            if (!Objects.equals(byEmail.getMobileNumber(), normalizedMobile)) {
-                throw new ApiException(
-                        HttpStatus.BAD_REQUEST,
-                        "Recipient email and mobile number do not match the same user"
-                );
-            }
-            return byEmail;
-        }
-
-        if (hasEmail) {
-            return findUserByEmail(recipientEmail, "Recipient not found");
-        }
-
-        String normalizedMobile = ValidationUtils.normalizeMobileNumber(recipientMobileNumber);
-        return users.findByMobileNumber(normalizedMobile)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Recipient not found"));
+        return recipientResolver.resolveRecipient(recipientEmail, recipientMobileNumber);
     }
 
     private AppUser findUserByEmail(String email, String notFoundMessage) {
-        String normalized = ValidationUtils.normalizeEmail(email);
-        return users.findByEmail(normalized)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, notFoundMessage));
+        return recipientResolver.findUserByEmail(email, notFoundMessage);
     }
 
     private void validateKey(String key) {

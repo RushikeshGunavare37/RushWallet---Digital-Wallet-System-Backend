@@ -1,6 +1,7 @@
 package com.rushgun.wallet.controller;
 
 import com.rushgun.wallet.dto.WalletDtos.AmountRequest;
+import com.rushgun.wallet.dto.WalletDtos.RecipientLookupResponse;
 import com.rushgun.wallet.dto.WalletDtos.TransactionResponse;
 import com.rushgun.wallet.dto.WalletDtos.TransferRequest;
 import com.rushgun.wallet.dto.WalletDtos.WalletResponse;
@@ -46,6 +47,15 @@ public class WalletController {
     public ResponseEntity<WalletSummaryResponse> summary(Authentication authentication) {
         String email = SecurityUtils.extractEmail(authentication);
         return ResponseEntity.ok(service.getSummary(email));
+    }
+
+    @GetMapping("/recipient")
+    public ResponseEntity<RecipientLookupResponse> lookupRecipient(
+            Authentication authentication,
+            @RequestParam(required = false) String email,
+            @RequestParam(required = false) String mobileNumber) {
+        String senderEmail = SecurityUtils.extractEmail(authentication);
+        return ResponseEntity.ok(service.lookupRecipient(senderEmail, email, mobileNumber));
     }
 
     @PostMapping("/add")
