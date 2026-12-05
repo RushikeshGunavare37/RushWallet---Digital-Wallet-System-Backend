@@ -16,6 +16,9 @@ import java.util.Optional;
 
 public interface WalletRepository extends JpaRepository<Wallet, Long> {
 
+    @Query("select w.id from Wallet w where w.user.id = :userId")
+    Optional<Long> findWalletIdByUserId(@Param("userId") Long userId);
+
     @EntityGraph(attributePaths = "user")
     Optional<Wallet> findByUserId(Long userId);
 

@@ -35,7 +35,8 @@ import java.util.UUID;
                 )
         },
         indexes = {
-                @Index(name = "idx_tx_created_at", columnList = "created_at")
+                @Index(name = "idx_tx_created_at", columnList = "created_at"),
+                @Index(name = "idx_tx_owner_created", columnList = "owner_user_id, created_at")
         }
 )
 public class WalletTransaction {
@@ -89,6 +90,12 @@ public class WalletTransaction {
     @Column(length = 255)
     private String description;
 
+    @Column(name = "request_hash", length = 64)
+    private String requestHash;
+
+    @Column(name = "failure_reason", length = 255)
+    private String failureReason;
+
     @Column(name = "owner_user_id", nullable = false)
     private Long ownerUserId;
 
@@ -112,8 +119,9 @@ public class WalletTransaction {
             Long owner,
             String operation,
             String key,
-            String description) {
-        this(from, to, amount, type, TransactionStatus.SUCCESS, owner, operation, key, description);
+            String description,
+            String requestHash) {
+        this(from, to, amount, type, TransactionStatus.SUCCESS, owner, operation, key, description, requestHash, null);
     }
 
     public WalletTransaction(
@@ -125,7 +133,9 @@ public class WalletTransaction {
             Long owner,
             String operation,
             String key,
-            String description) {
+            String description,
+            String requestHash,
+            String failureReason) {
         if (from == null && to == null) {
             throw new IllegalArgumentException("At least one of fromWallet or toWallet must be provided");
         }
@@ -158,6 +168,8 @@ public class WalletTransaction {
         this.type = Objects.requireNonNull(type, "TransactionType must not be null");
         this.status = Objects.requireNonNull(status, "TransactionStatus must not be null");
         this.description = (description == null || description.isBlank()) ? null : description.trim();
+        this.requestHash = requestHash;
+        this.failureReason = (failureReason == null || failureReason.isBlank()) ? null : failureReason.trim();
         this.ownerUserId = Objects.requireNonNull(owner, "Owner user ID must not be null");
         this.operation = operation.trim();
         this.idempotencyKey = key.trim();
@@ -228,6 +240,14 @@ public class WalletTransaction {
 
     public String getDescription() {
         return description;
+    }
+
+    public String getRequestHash() {
+        return requestHash;
+    }
+
+    public String getFailureReason() {
+        return failureReason;
     }
 
     public Long getOwnerUserId() {

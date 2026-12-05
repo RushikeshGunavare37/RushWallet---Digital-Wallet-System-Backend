@@ -49,6 +49,9 @@ public class AppUser {
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
 
+    @Column(name = "token_version", nullable = false)
+    private long tokenVersion = 0L;
+
     protected AppUser() {
     }
 
@@ -117,7 +120,17 @@ public class AppUser {
 
     public void updatePassword(String encodedPassword) {
         this.password = Objects.requireNonNull(encodedPassword, "Password must not be null");
+        this.tokenVersion += 1;
         this.updatedAt = LocalDateTime.now();
+    }
+
+    public void incrementTokenVersion() {
+        this.tokenVersion += 1;
+        this.updatedAt = LocalDateTime.now();
+    }
+
+    public long getTokenVersion() {
+        return tokenVersion;
     }
 
     public Long getId() {

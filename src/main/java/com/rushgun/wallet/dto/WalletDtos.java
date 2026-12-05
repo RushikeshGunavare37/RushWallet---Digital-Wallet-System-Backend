@@ -100,6 +100,7 @@ public class WalletDtos {
             String type,
             String status,
             String description,
+            String failureReason,
             LocalDateTime createdAt,
             String idempotencyKey
     ) {
@@ -119,6 +120,7 @@ public class WalletDtos {
                     t.getType().name(),
                     t.getStatus().name(),
                     t.getDescription(),
+                    t.getFailureReason(),
                     t.getCreatedAt(),
                     t.getIdempotencyKey()
             );

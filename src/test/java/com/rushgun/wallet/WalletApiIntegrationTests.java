@@ -2,25 +2,35 @@ package com.rushgun.wallet;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rushgun.wallet.security.AuthRateLimitFilter;
+import com.rushgun.wallet.service.PasswordResetNotifier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.time.LocalDateTime;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -39,11 +49,20 @@ class WalletApiIntegrationTests {
     @Autowired
     private JdbcTemplate jdbc;
 
+    @Autowired
+    private AuthRateLimitFilter rateLimitFilter;
+
+    @SpyBean
+    private PasswordResetNotifier passwordResetNotifier;
+
     private String aliceToken;
     private String bobToken;
 
     @BeforeEach
     void setUp() throws Exception {
+        rateLimitFilter.reset();
+        jdbc.update("DELETE FROM password_reset_tokens");
+        jdbc.update("DELETE FROM refresh_tokens");
         jdbc.update("DELETE FROM wallet_transactions");
         jdbc.update("DELETE FROM wallets");
         jdbc.update("DELETE FROM users");
@@ -225,12 +244,16 @@ class WalletApiIntegrationTests {
                         .content("{\"currentPassword\":\"wrongPass\",\"newPassword\":\"NewPass1234\"}"))
                 .andExpect(status().isBadRequest());
 
-        // Change password succeeds and new password works
+        // Change password succeeds, old JWT is invalidated, and new password works
         mvc.perform(put("/user/password")
                         .header("Authorization", bearer(aliceToken))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"currentPassword\":\"Password123\",\"newPassword\":\"NewPass1234\"}"))
                 .andExpect(status().isOk());
+
+        mvc.perform(get("/wallet")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isUnauthorized());
 
         loginAndGetToken("alice@example.com", "NewPass1234");
     }
@@ -504,11 +527,17 @@ class WalletApiIntegrationTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.recipientName").value("Bob Jones"));
 
-        mvc.perform(get("/admin/transactions?type=ADD&email=bob@example.com")
+        mvc.perform(get("/admin/transactions?type=ADD&status=SUCCESS&email=bob@example.com")
                         .header("Authorization", bearer(adminToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalElements").value(1))
                 .andExpect(jsonPath("$.content[0].recipientName").value("Bob Jones"));
+
+        mvc.perform(get("/admin/transactions?type=ADD&status=FAILED&email=bob@example.com")
+                        .header("Authorization", bearer(adminToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].failureReason").value("Wallet is frozen"));
 
         // Verify null sender_name in DB for ADD transaction
         String dbSenderName = jdbc.queryForObject(
@@ -526,7 +555,189 @@ class WalletApiIntegrationTests {
                         .header("Access-Control-Request-Method", "POST")
                         .header("Access-Control-Request-Headers", "Content-Type,Authorization,Idempotency-Key"))
                 .andExpect(status().isOk())
-                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
-                        .string("Access-Control-Allow-Origin", "http://localhost:5173"));
+                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:5173"));
+    }
+
+    @Test
+    void refreshTokenRotatesAndReuseRevokesAllSessions() throws Exception {
+        String loginJson = mvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"alice@example.com\",\"password\":\"Password123\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.refreshToken").isNotEmpty())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        String refresh1 = mapper.readTree(loginJson).get("refreshToken").asText();
+
+        String refreshJson = mvc.perform(post("/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("refreshToken", refresh1))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.token").isNotEmpty())
+                .andExpect(jsonPath("$.refreshToken").isNotEmpty())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        String refresh2 = mapper.readTree(refreshJson).get("refreshToken").asText();
+        assertNotEquals(refresh1, refresh2);
+
+        // Reusing old refresh1 must fail and revoke refresh2 as well
+        mvc.perform(post("/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("refreshToken", refresh1))))
+                .andExpect(status().isUnauthorized());
+
+        mvc.perform(post("/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("refreshToken", refresh2))))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void logoutInvalidatesAccessAndRefreshTokens() throws Exception {
+        String loginJson = mvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"alice@example.com\",\"password\":\"Password123\"}"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode node = mapper.readTree(loginJson);
+        String accessToken = node.get("token").asText();
+        String refreshToken = node.get("refreshToken").asText();
+
+        mvc.perform(post("/auth/logout")
+                        .header("Authorization", bearer(accessToken))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("refreshToken", refreshToken))))
+                .andExpect(status().isOk());
+
+        mvc.perform(get("/wallet")
+                        .header("Authorization", bearer(accessToken)))
+                .andExpect(status().isUnauthorized());
+
+        mvc.perform(post("/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("refreshToken", refreshToken))))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void forgotAndResetPasswordUpdatesPasswordAndRevokesOldTokens() throws Exception {
+        mvc.perform(post("/auth/forgot-password")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"alice@example.com\"}"))
+                .andExpect(status().isOk());
+
+        // Non-existent email also returns generic 200 OK
+        mvc.perform(post("/auth/forgot-password")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"nobody@example.com\"}"))
+                .andExpect(status().isOk());
+
+        ArgumentCaptor<String> tokenCaptor = ArgumentCaptor.forClass(String.class);
+        verify(passwordResetNotifier).sendResetToken(eq("alice@example.com"), tokenCaptor.capture(), any(LocalDateTime.class));
+        String rawResetToken = tokenCaptor.getValue();
+
+        mvc.perform(post("/auth/reset-password")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of(
+                                "token", rawResetToken,
+                                "newPassword", "ResetPass999"
+                        ))))
+                .andExpect(status().isOk());
+
+        // Old token invalidated
+        mvc.perform(get("/wallet")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isUnauthorized());
+
+        // Reuse reset token fails
+        mvc.perform(post("/auth/reset-password")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of(
+                                "token", rawResetToken,
+                                "newPassword", "ResetPass888"
+                        ))))
+                .andExpect(status().isBadRequest());
+
+        loginAndGetToken("alice@example.com", "ResetPass999");
+    }
+
+    @Test
+    void idempotencyKeyRejectsChangedDescriptionPayload() throws Exception {
+        mvc.perform(post("/wallet/add")
+                        .header("Authorization", bearer(aliceToken))
+                        .header("Idempotency-Key", "desc-check-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":100.00,\"description\":\"First note\"}"))
+                .andExpect(status().isOk());
+
+        mvc.perform(post("/wallet/add")
+                        .header("Authorization", bearer(aliceToken))
+                        .header("Idempotency-Key", "desc-check-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":100.00,\"description\":\"Changed note\"}"))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void failedTransactionsAreAuditedAndLimitsAreEnforced() throws Exception {
+        // Exceeding single transaction limit (100000.00) -> 400 and audited as FAILED
+        mvc.perform(post("/wallet/add")
+                        .header("Authorization", bearer(aliceToken))
+                        .header("Idempotency-Key", "too-large-add")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":150000.00}"))
+                .andExpect(status().isBadRequest());
+
+        // Insufficient funds transfer -> 400 and audited as FAILED, and retrying same key after deposit succeeds!
+        mvc.perform(post("/wallet/transfer")
+                        .header("Authorization", bearer(aliceToken))
+                        .header("Idempotency-Key", "retry-after-topup")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"recipientEmail\":\"bob@example.com\",\"amount\":50.00}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/wallet/add")
+                        .header("Authorization", bearer(aliceToken))
+                        .header("Idempotency-Key", "topup-before-retry")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":100.00}"))
+                .andExpect(status().isOk());
+
+        mvc.perform(post("/wallet/transfer")
+                        .header("Authorization", bearer(aliceToken))
+                        .header("Idempotency-Key", "retry-after-topup")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"recipientEmail\":\"bob@example.com\",\"amount\":50.00}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCESS"));
+
+        jdbc.update("UPDATE users SET role='ADMIN' WHERE email='alice@example.com'");
+        String adminToken = loginAndGetToken("alice@example.com", "Password123");
+
+        mvc.perform(get("/admin/transactions?status=FAILED")
+                        .header("Authorization", bearer(adminToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.content[0].failureReason").isNotEmpty());
+    }
+
+    @Test
+    void actuatorHealthAndCorrelationIdHeaderWork() throws Exception {
+        mvc.perform(get("/actuator/health")
+                        .header("X-Request-Id", "req-health-check-1"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Request-Id", "req-health-check-1"))
+                .andExpect(jsonPath("$.status").value("UP"));
+
+        mvc.perform(get("/actuator/metrics")
+                        .header("Authorization", bearer(aliceToken)))
+                .andExpect(status().isForbidden());
     }
 }

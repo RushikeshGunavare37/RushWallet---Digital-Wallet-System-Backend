@@ -90,6 +90,12 @@ public interface WalletTransactionRepository extends JpaRepository<WalletTransac
             "where t.fromWallet.user.id = :userId and t.status = com.rushgun.wallet.entity.TransactionStatus.SUCCESS")
     BigDecimal sumOutgoingByUserId(@Param("userId") Long userId);
 
+    @Query("select coalesce(sum(t.amount), 0) from WalletTransaction t " +
+            "where t.fromWallet.user.id = :userId " +
+            "and t.status = com.rushgun.wallet.entity.TransactionStatus.SUCCESS " +
+            "and t.createdAt >= :since")
+    BigDecimal sumOutgoingSinceByUserId(@Param("userId") Long userId, @Param("since") LocalDateTime since);
+
     @Query("select count(t) from WalletTransaction t " +
             "left join t.fromWallet fw left join fw.user fwu " +
             "left join t.toWallet tw left join tw.user twu " +

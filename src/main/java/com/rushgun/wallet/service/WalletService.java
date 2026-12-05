@@ -22,10 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 
 @Service
@@ -34,14 +31,20 @@ public class WalletService {
     private final WalletRepository wallets;
     private final UserRepository users;
     private final WalletTransactionRepository transactions;
+    private final WalletTransactionExecutor executor;
+    private final TransactionAuditService auditService;
 
     public WalletService(
             WalletRepository wallets,
             UserRepository users,
-            WalletTransactionRepository transactions) {
+            WalletTransactionRepository transactions,
+            WalletTransactionExecutor executor,
+            TransactionAuditService auditService) {
         this.wallets = wallets;
         this.users = users;
         this.transactions = transactions;
+        this.executor = executor;
+        this.auditService = auditService;
     }
 
     @Transactional(readOnly = true)
@@ -71,127 +74,31 @@ public class WalletService {
         );
     }
 
-    @Transactional
     public TransactionResponse add(String email, BigDecimal amount, String key, String description) {
-        validateKey(key);
-        validateAmount(amount);
-
-        AppUser user = findUserByEmail(email, "User not found");
-        Wallet wallet = wallets.findByUserIdForUpdate(user.getId())
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Wallet not found"));
-
-        var prior = transactions.findByOwnerUserIdAndOperationAndIdempotencyKey(user.getId(), "ADD", key.trim());
-        if (prior.isPresent()) {
-            WalletTransaction existing = prior.get();
-            validateIdempotentAmount(existing, amount);
-            return TransactionResponse.from(existing);
+        try {
+            return executor.executeAdd(email, amount, key, description);
+        } catch (WalletOperationException ex) {
+            recordFailure(ex);
+            throw ex;
         }
-
-        ensureWalletActive(wallet, "Wallet is frozen");
-        wallet.credit(amount);
-
-        WalletTransaction saved = transactions.save(
-                new WalletTransaction(null, wallet, amount, TransactionType.ADD, user.getId(), "ADD", key, description)
-        );
-        return TransactionResponse.from(saved);
     }
 
-    @Transactional
     public TransactionResponse withdraw(String email, BigDecimal amount, String key, String description) {
-        validateKey(key);
-        validateAmount(amount);
-
-        AppUser user = findUserByEmail(email, "User not found");
-        Wallet wallet = wallets.findByUserIdForUpdate(user.getId())
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Wallet not found"));
-
-        var prior = transactions.findByOwnerUserIdAndOperationAndIdempotencyKey(user.getId(), "WITHDRAW", key.trim());
-        if (prior.isPresent()) {
-            WalletTransaction existing = prior.get();
-            validateIdempotentAmount(existing, amount);
-            return TransactionResponse.from(existing);
+        try {
+            return executor.executeWithdraw(email, amount, key, description);
+        } catch (WalletOperationException ex) {
+            recordFailure(ex);
+            throw ex;
         }
-
-        ensureWalletActive(wallet, "Wallet is frozen");
-        if (wallet.getBalance().compareTo(amount) < 0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Insufficient wallet balance");
-        }
-
-        wallet.debit(amount);
-        WalletTransaction saved = transactions.save(
-                new WalletTransaction(wallet, null, amount, TransactionType.WITHDRAW, user.getId(), "WITHDRAW", key, description)
-        );
-        return TransactionResponse.from(saved);
     }
 
-    @Transactional
     public TransactionResponse transfer(String email, TransferRequest request, String key) {
-        if (request == null) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Transfer request is required");
+        try {
+            return executor.executeTransfer(email, request, key);
+        } catch (WalletOperationException ex) {
+            recordFailure(ex);
+            throw ex;
         }
-        validateKey(key);
-        validateAmount(request.amount());
-
-        String senderEmail = ValidationUtils.normalizeEmail(email);
-        AppUser sender = findUserByEmail(senderEmail, "Sender not found");
-        AppUser recipient = resolveRecipient(request.recipientEmail(), request.recipientMobileNumber());
-
-        if (sender.getId().equals(recipient.getId())) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot transfer to yourself");
-        }
-
-        Wallet senderRef = findWalletByUserId(sender.getId(), "Sender wallet not found");
-        Wallet recipientRef = findWalletByUserId(recipient.getId(), "Recipient wallet not found");
-
-        Long firstId = Math.min(senderRef.getId(), recipientRef.getId());
-        Long secondId = Math.max(senderRef.getId(), recipientRef.getId());
-
-        List<Wallet> locked = wallets.lockWallets(List.of(firstId, secondId));
-        if (locked.size() != 2) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "One or both wallets could not be locked");
-        }
-
-        Map<Long, Wallet> byId = new HashMap<>();
-        for (Wallet w : locked) {
-            byId.put(w.getId(), w);
-        }
-
-        Wallet from = byId.get(senderRef.getId());
-        Wallet to = byId.get(recipientRef.getId());
-        if (from == null || to == null) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "Wallet not found");
-        }
-
-        var prior = transactions.findByOwnerUserIdAndOperationAndIdempotencyKey(sender.getId(), "TRANSFER", key.trim());
-        if (prior.isPresent()) {
-            WalletTransaction existing = prior.get();
-            validateIdempotentTransfer(existing, to.getId(), request.amount());
-            return TransactionResponse.from(existing);
-        }
-
-        ensureWalletActive(from, "Sender wallet is frozen");
-        ensureWalletActive(to, "Recipient wallet is frozen");
-
-        if (from.getBalance().compareTo(request.amount()) < 0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Insufficient wallet balance");
-        }
-
-        from.debit(request.amount());
-        to.credit(request.amount());
-
-        WalletTransaction saved = transactions.save(
-                new WalletTransaction(
-                        from,
-                        to,
-                        request.amount(),
-                        TransactionType.TRANSFER,
-                        sender.getId(),
-                        "TRANSFER",
-                        key,
-                        request.description()
-                )
-        );
-        return TransactionResponse.from(saved);
     }
 
     @Transactional(readOnly = true)
@@ -233,33 +140,19 @@ public class WalletService {
         return TransactionResponse.from(tx);
     }
 
-    private AppUser resolveRecipient(String recipientEmail, String recipientMobileNumber) {
-        boolean hasEmail = recipientEmail != null && !recipientEmail.isBlank();
-        boolean hasMobile = recipientMobileNumber != null && !recipientMobileNumber.isBlank();
-
-        if (!hasEmail && !hasMobile) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Recipient email or mobile number is required");
-        }
-
-        if (hasEmail && hasMobile) {
-            AppUser byEmail = findUserByEmail(recipientEmail, "Recipient not found");
-            String normalizedMobile = ValidationUtils.normalizeMobileNumber(recipientMobileNumber);
-            if (!Objects.equals(byEmail.getMobileNumber(), normalizedMobile)) {
-                throw new ApiException(
-                        HttpStatus.BAD_REQUEST,
-                        "Recipient email and mobile number do not match the same user"
-                );
-            }
-            return byEmail;
-        }
-
-        if (hasEmail) {
-            return findUserByEmail(recipientEmail, "Recipient not found");
-        }
-
-        String normalizedMobile = ValidationUtils.normalizeMobileNumber(recipientMobileNumber);
-        return users.findByMobileNumber(normalizedMobile)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Recipient not found"));
+    private void recordFailure(WalletOperationException ex) {
+        auditService.recordFailure(
+                ex.getFromWalletId(),
+                ex.getToWalletId(),
+                ex.getAmount(),
+                ex.getType(),
+                ex.getOwnerUserId(),
+                ex.getOperation(),
+                ex.getKey(),
+                ex.getDescription(),
+                ex.getRequestHash(),
+                ex.getMessage()
+        );
     }
 
     private AppUser findUserByEmail(String email, String notFoundMessage) {
@@ -278,12 +171,6 @@ public class WalletService {
         return findWalletByUserId(user.getId(), "Wallet not found");
     }
 
-    private void ensureWalletActive(Wallet wallet, String message) {
-        if (wallet.isFrozen()) {
-            throw new ApiException(HttpStatus.FORBIDDEN, message);
-        }
-    }
-
     private String normalizeDirection(String direction) {
         if (direction == null || direction.isBlank()) {
             return "ALL";
@@ -293,31 +180,5 @@ public class WalletService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Direction must be ALL, INCOMING, or OUTGOING");
         }
         return normalized;
-    }
-
-    private void validateKey(String key) {
-        if (key == null || key.isBlank() || key.length() > 100) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "A valid Idempotency-Key header is required");
-        }
-    }
-
-    private void validateAmount(BigDecimal amount) {
-        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Amount must be greater than zero");
-        }
-    }
-
-    private void validateIdempotentAmount(WalletTransaction existing, BigDecimal amount) {
-        if (existing.getAmount().compareTo(amount) != 0) {
-            throw new ApiException(HttpStatus.CONFLICT, "Idempotency-Key already used with a different amount");
-        }
-    }
-
-    private void validateIdempotentTransfer(WalletTransaction existing, Long expectedToWalletId, BigDecimal amount) {
-        validateIdempotentAmount(existing, amount);
-        Long existingToId = existing.getToWallet() == null ? null : existing.getToWallet().getId();
-        if (!Objects.equals(existingToId, expectedToWalletId)) {
-            throw new ApiException(HttpStatus.CONFLICT, "Idempotency-Key already used with a different recipient");
-        }
     }
 }

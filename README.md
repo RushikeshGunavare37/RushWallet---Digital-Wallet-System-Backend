@@ -7,10 +7,11 @@ A backend wallet management system built with **Java 17**, **Spring Boot 3**, **
 ## Tech Stack
 
 * **Language:** Java 17
-* **Framework:** Spring Boot 3.x (Spring Web, Spring Security, Spring Data JPA, Spring Validation)
-* **Authentication:** Stateless JWT (`io.jsonwebtoken` / JJWT) + `BCryptPasswordEncoder`
-* **Database:** MySQL 8.0+ (`wallet_db` for runtime, `wallet_test_db` for `test` profile)
-* **Build & Testing:** Maven, JUnit 5, Spring Boot Test (`MockMvc`)
+* **Framework:** Spring Boot 3.x (Spring Web, Spring Security, Spring Data JPA, Spring Validation, Spring Boot Actuator)
+* **Authentication:** Stateless JWT (`io.jsonwebtoken` / JJWT) with token-version revocation, rotating refresh tokens, & `BCryptPasswordEncoder`
+* **Database & Migrations:** MySQL 8.0+ (`wallet_db` for runtime, `wallet_test_db` for `test` profile) managed with **Flyway** (`ddl-auto=validate`)
+* **API Docs & Observability:** `springdoc-openapi` Swagger UI (`/swagger-ui.html`), `/actuator/health`, correlation `X-Request-Id` MDC logging
+* **Build & Testing:** Maven, JUnit 5, Spring Boot Test (`MockMvc`), multi-threaded concurrency tests
 
 ---
 
@@ -28,22 +29,33 @@ Configure runtime properties in `src/main/resources/application.properties` (or 
 
 ```properties
 spring.application.name=wallet-system
-server.port=8080
+server.port=${SERVER_PORT:8080}
 
-spring.datasource.url=jdbc:mysql://localhost:3306/wallet_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Kolkata
-spring.datasource.username=root
-spring.datasource.password=your_mysql_password
+spring.datasource.url=${DB_URL:jdbc:mysql://localhost:3306/wallet_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Kolkata}
+spring.datasource.username=${DB_USERNAME:root}
+spring.datasource.password=${DB_PASSWORD:030702}
 spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver
 
-spring.jpa.hibernate.ddl-auto=update
+spring.jpa.hibernate.ddl-auto=validate
 spring.jpa.open-in-view=false
-spring.jpa.show-sql=false
+
+spring.flyway.enabled=true
+spring.flyway.baseline-on-migrate=true
+spring.flyway.baseline-version=1
 
 app.jwt.secret=${JWT_SECRET:ChangeThisDevelopmentSecretKeyToAtLeastThirtyTwoCharacters!}
-app.jwt.expiration-ms=86400000
+app.jwt.expiration-ms=${JWT_EXPIRATION_MS:86400000}
+app.jwt.refresh-expiration-ms=${JWT_REFRESH_EXPIRATION_MS:604800000}
+app.auth.reset-token-expiration-minutes=${AUTH_RESET_TOKEN_MINUTES:15}
+app.cors.allowed-origins=${CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*}
+app.rate-limit.enabled=${RATE_LIMIT_ENABLED:true}
+app.rate-limit.auth-max-requests=${RATE_LIMIT_AUTH_MAX:30}
+app.rate-limit.window-seconds=${RATE_LIMIT_WINDOW_SECONDS:60}
+app.wallet.max-transaction-amount=${WALLET_MAX_TX_AMOUNT:100000.00}
+app.wallet.daily-outgoing-limit=${WALLET_DAILY_OUTGOING_LIMIT:250000.00}
 ```
 
-> **Note:** If upgrading an existing `wallet_db` schema created before `name`, `mobile_number`, `birth_date`, and transaction name columns were added, drop/recreate the local dev database or migrate existing rows before running with `ddl-auto=update`.
+> **Note:** Flyway migrations live in `src/main/resources/db/migration/` (`V1__initial_schema.sql`, `V2__security_and_ledger_enhancements.sql`). Existing `wallet_db` instances are baselined at V1 automatically and migrated to V2.
 
 ---
 
@@ -106,7 +118,22 @@ Authenticates an existing user and issues a JWT bearer token.
     "password": "Password123"
   }
   ```
-* **Response (`200 OK`):** Same shape as registration (`AuthResponse`).
+* **Response (`200 OK`):** Same shape as registration (`AuthResponse`, including `token` and `refreshToken`).
+
+#### Refresh Access Token (with Reuse Detection)
+* **Endpoint:** `POST /auth/refresh`
+* **Request Body:** `{ "refreshToken": "<refresh-token>" }`
+* **Response (`200 OK`):** Issues a rotated `AuthResponse` (`token` + new `refreshToken`). Reusing a revoked token invalidates all active sessions for that user.
+
+#### Logout
+* **Endpoint:** `POST /auth/logout`
+* **Request Body (optional):** `{ "refreshToken": "<refresh-token>" }` — revokes the refresh token and increments `tokenVersion` when authenticated, invalidating active JWTs immediately.
+
+#### Forgot & Reset Password
+* **Forgot Password:** `POST /auth/forgot-password` with `{ "email": "alice@example.com" }` (always returns `200 OK` to prevent email enumeration; dispatches via `PasswordResetNotifier`).
+* **Reset Password:** `POST /auth/reset-password` with `{ "token": "<reset-token>", "newPassword": "NewPassword123" }` (invalidates old JWTs and refresh tokens).
+
+> All `POST /auth/**` endpoints are protected by `AuthRateLimitFilter` (`429 Too Many Requests` + `Retry-After`).
 
 ---
 
@@ -281,6 +308,15 @@ Log in again via `POST /auth/login` to obtain a fresh JWT with `ROLE_ADMIN` priv
   * `PATCH /admin/wallets/{walletId}/freeze`
   * `PATCH /admin/wallets/{walletId}/unfreeze`
 * **List / Filter All Transactions:** `GET /admin/transactions?page=0&size=20&type=TRANSFER&status=SUCCESS&email=bob@example.com`
+
+---
+
+### 5. Observability & API Documentation
+
+* **Health Check (Public):** `GET /actuator/health`
+* **Metrics & Info (`ROLE_ADMIN`):** `GET /actuator/info`, `GET /actuator/metrics`
+* **Swagger / OpenAPI UI:** `http://localhost:8080/swagger-ui.html`
+* **Correlation ID:** Every request accepts/returns `X-Request-Id` and attaches `requestId` to SLF4J MDC logs.
 
 ---
 

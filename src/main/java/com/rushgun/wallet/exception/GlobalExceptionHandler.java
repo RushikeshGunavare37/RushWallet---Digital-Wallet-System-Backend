@@ -1,6 +1,8 @@
 package com.rushgun.wallet.exception;
 
 import jakarta.validation.ConstraintViolationException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -25,6 +27,8 @@ import java.util.stream.Collectors;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
     public record ErrorResponse(
             String timestamp,
             int status,
@@ -36,6 +40,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ErrorResponse> handleApiException(ApiException ex) {
         HttpStatus status = ex.getStatus() != null ? ex.getStatus() : HttpStatus.BAD_REQUEST;
+        if (status.is5xxServerError()) {
+            log.error("API error status={} message={}", status.value(), ex.getMessage(), ex);
+        } else {
+            log.debug("API error status={} message={}", status.value(), ex.getMessage());
+        }
         return buildResponse(status, ex.getMessage(), null);
     }
 
@@ -85,6 +94,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ErrorResponse> handleDataIntegrity(DataIntegrityViolationException ex) {
+        log.warn("Data integrity violation: {}", ex.getMostSpecificCause().getMessage());
         return buildResponse(HttpStatus.CONFLICT, "Request conflicts with existing data", null);
     }
 
@@ -105,6 +115,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleGenericException(Exception ex) {
+        log.error("Unhandled internal exception", ex);
         return buildResponse(HttpStatus.INTERNAL_SERVER_ERROR, "Unexpected internal error", null);
     }
 
